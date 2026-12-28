@@ -1,0 +1,15 @@
+torch>=2.4.1
+numpy>=1.24.0
+pandas>=2.0.0
+scikit-learn>=1.3.0
+tqdm>=4.64.0
+
+# Required official evaluation library for primary VUS-ROC / VUS-PR metrics:
+#   - TSB-AD (TSB_AD.evaluation.basic_metrics.basic_metricor.RangeAUC_volume_opt):
+#       https://github.com/TheDatumOrg/TSB-AD
+#
+# Optional official evaluation libraries for full 8-metric Table 4 reproduction:
+#   - VUS (vus.utils.metrics.metricor.RangeAUC -> Range-AUC-ROC, Range-AUC-PR):
+#       https://github.com/TheDatumOrg/VUS
+#   - affiliation-metrics-py (Aff-F1):
+#       https://github.com/ahstat/affiliation-metrics-py
