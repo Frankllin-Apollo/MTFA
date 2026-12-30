@@ -1,8 +1,9 @@
 """Aggregate multi-seed MTFA test_metrics.json outputs into Mean +/- Std tables.
 
 Standard deviations use population std (ddof=0) over the evaluated random seeds,
-matching Supplementary Tables S1-S2. Missing seeds or primary metrics raise an
-error by default to prevent mixing incomplete runs into averages.
+matching Supplementary Tables S1-S2. Missing seeds, non-finite metrics, mismatched
+seed/dataset metadata, duplicate checkpoint paths, or mixed model/evaluation
+configurations across seeds raise an error by default.
 """
 
 import argparse
@@ -17,6 +18,21 @@ DEFAULT_DATASETS = ['SWaT', 'SMD', 'PSM', 'HAI', 'MSL', 'SWAN']
 DEFAULT_SEEDS = [2027, 2028, 2029, 2030, 2031]
 
 
+def _canonical_dataset(name):
+    return 'SWAN' if name in ('SWAN', 'NIPS_TS_Swan') else name
+
+
+def _config_signature(data):
+    model_cfg = data.get('model_config')
+    eval_cfg = data.get('eval_config')
+    if model_cfg is None and eval_cfg is None:
+        return None
+    return (
+        json.dumps(model_cfg or {}, sort_keys=True),
+        json.dumps(eval_cfg or {}, sort_keys=True),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description='Summarize multi-seed MTFA benchmark results')
     parser.add_argument('--save_path', type=str, default='./checkpoints')
@@ -27,12 +43,24 @@ def main():
         action='store_true',
         help='Allow summarizing when some requested seeds or metrics are missing',
     )
+    parser.add_argument(
+        '--allow_mixed_configs',
+        action='store_true',
+        help='Allow aggregating runs whose recorded model_config / eval_config differ',
+    )
     args = parser.parse_args()
 
     rows = []
     missing = []
+    provenance_errors = []
+
     for ds in args.datasets:
         vrs, vps = [], []
+        expected_ds = _canonical_dataset(ds)
+        ref_sig = None
+        ref_seed = None
+        seen_ckpts = {}
+
         for seed in args.seeds:
             path = os.path.join(args.save_path, f'seed{seed}', ds, 'test_metrics.json')
             if not os.path.isfile(path):
@@ -40,6 +68,42 @@ def main():
                 continue
             with open(path, encoding='utf-8') as f:
                 data = json.load(f)
+
+            # Verify dataset / seed identity recorded inside test_metrics.json
+            rec_ds = data.get('canonical_dataset') or data.get('dataset')
+            if rec_ds is not None and _canonical_dataset(rec_ds) != expected_ds:
+                provenance_errors.append(
+                    f'{path}: recorded dataset={rec_ds!r} does not match expected {ds!r}'
+                )
+            rec_seed = data.get('seed')
+            if rec_seed is not None and int(rec_seed) != int(seed):
+                provenance_errors.append(
+                    f'{path}: recorded seed={rec_seed!r} does not match expected {seed}'
+                )
+
+            # Guard against multiple seeds accidentally evaluating the same checkpoint file
+            ckpt_path = data.get('checkpoint_path')
+            if ckpt_path is not None:
+                norm_ckpt = os.path.normpath(ckpt_path)
+                if norm_ckpt in seen_ckpts:
+                    provenance_errors.append(
+                        f'{ds}: seed{seed} and seed{seen_ckpts[norm_ckpt]} evaluated '
+                        f'the same checkpoint ({norm_ckpt})'
+                    )
+                else:
+                    seen_ckpts[norm_ckpt] = seed
+
+            # Verify consistent model/evaluation configuration across seeds of a dataset
+            sig = _config_signature(data)
+            if not args.allow_mixed_configs:
+                if ref_seed is None:
+                    ref_sig = sig
+                    ref_seed = seed
+                elif sig != ref_sig:
+                    provenance_errors.append(
+                        f'{ds}: configuration mismatch between seed{ref_seed} and seed{seed}'
+                    )
+
             metrics = data.get('metrics', {})
             if 'VUS_ROC' not in metrics or 'VUS_PR' not in metrics:
                 missing.append(f'{ds} seed{seed} (missing VUS_ROC/VUS_PR in {path})')
@@ -51,6 +115,15 @@ def main():
             vrs.append(vr_val * 100.0)
             vps.append(vp_val * 100.0)
         rows.append((ds, vrs, vps))
+
+    if provenance_errors:
+        details = '\n  - '.join(provenance_errors)
+        print(
+            f'[Error] Result provenance validation failed ({len(provenance_errors)} issues):\n'
+            f'  - {details}',
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if missing and not args.allow_incomplete:
         details = '\n  - '.join(missing)

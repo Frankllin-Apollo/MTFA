@@ -68,6 +68,11 @@ def parse_args():
     parser.add_argument('--require_all_metrics', action='store_true')
 
     args = parser.parse_args()
+    if args.checkpoint_path is not None and args.mode != 'test':
+        raise ValueError(
+            '--checkpoint_path is only allowed with --mode test '
+            '(do not pass an external checkpoint with --mode train or --mode both).'
+        )
     profile = DATASET_PROFILES[args.dataset]
     if args.input_c is None:
         args.input_c = profile['channels']

@@ -30,6 +30,7 @@ MTFA/
 │   ├── summarize_results.py   # Multi-seed Mean +/- Std aggregator
 │   └── tools.py               # Seeding, checkpointing, and early stopping
 ├── scripts/
+│   ├── prepare_hai.py         # HAI 21.03 leak-free preprocessing (removes 43,202 overlapping rows)
 │   ├── SMD.sh
 │   ├── MSL.sh
 │   ├── SWaT.sh
@@ -108,25 +109,35 @@ For single-sequence benchmarks (`SMD`, `MSL`, `SWaT`, `PSM`, `NIPS_TS_Swan`), th
 
 ### Preparing HAI (`dataset/HAI/prepared_v1/`)
 
-We use **HAI 21.03** (79 sensor channels, 1-second sampling) and remove `43,202` training samples whose timestamps overlap with the official test recordings (from `921,603` original training samples). The remaining `878,401` samples are chronologically partitioned into `702,700` optimization samples (**3 training recordings**, `7,026` non-overlapping windows) and `175,701` validation samples (**1 validation recording**, `1,757` windows), paired with **5 test recordings** (`402,000` evaluated steps / `4,020` windows). Standardization is fitted exclusively on the optimization partition, and incomplete trailing windows (`< 100` steps) are discarded independently for each segment so windows and segment-level VUS / Range-AUC / Aff-F1 evaluations never cross recording boundaries. Place the segment arrays alongside `manifest.json`:
+We use **HAI 21.03** (79 sensor channels, 1-second sampling) and remove `43,202` training samples whose timestamps overlap with the official test recordings (from `921,603` original training samples). The remaining `878,401` samples are chronologically partitioned into `702,700` optimization samples (**3 training recordings**, `7,026` non-overlapping windows) and `175,701` validation samples (**1 validation recording**, `1,757` windows), paired with **5 test recordings** (`402,000` evaluated steps / `4,020` windows). Standardization is fitted exclusively on the optimization partition, and incomplete trailing windows (`< 100` steps) are discarded independently for each segment so windows and segment-level VUS / Range-AUC / Aff-F1 evaluations never cross recording boundaries.
+
+To generate `dataset/HAI/prepared_v1/` directly from the official HAI 21.03 CSV files (`train1..3.csv` and `test1..5.csv`, or `.csv.gz`), run:
+
+```bash
+python scripts/prepare_hai.py \
+  --raw_dir ./dataset/HAI/21.03 \
+  --output_dir ./dataset/HAI/prepared_v1
+```
+
+This creates the segment arrays alongside `manifest.json`:
 
 ```json
 {
   "channels": 79,
   "train": [
-    {"data": "train_0.npy"},
-    {"data": "train_1.npy"},
-    {"data": "train_2.npy"}
+    {"data": "train_train1_0.npy"},
+    {"data": "train_train2_0.npy"},
+    {"data": "train_train3_0.npy"}
   ],
   "valid": [
-    {"data": "valid_0.npy"}
+    {"data": "valid_train3_0.npy"}
   ],
   "test": [
-    {"data": "test_0.npy", "labels": "test_0_label.npy"},
-    {"data": "test_1.npy", "labels": "test_1_label.npy"},
-    {"data": "test_2.npy", "labels": "test_2_label.npy"},
-    {"data": "test_3.npy", "labels": "test_3_label.npy"},
-    {"data": "test_4.npy", "labels": "test_4_label.npy"}
+    {"data": "test_test1.npy", "labels": "test_test1_label.npy"},
+    {"data": "test_test2.npy", "labels": "test_test2_label.npy"},
+    {"data": "test_test3.npy", "labels": "test_test3_label.npy"},
+    {"data": "test_test4.npy", "labels": "test_test4_label.npy"},
+    {"data": "test_test5.npy", "labels": "test_test5_label.npy"}
   ]
 }
 ```

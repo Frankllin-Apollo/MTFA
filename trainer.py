@@ -17,6 +17,43 @@ from utils import (
 )
 
 
+MODEL_CONFIG_KEYS = (
+    'dataset',
+    'win_size',
+    'input_c',
+    'output_c',
+    'd_model',
+    'n_heads',
+    'e_layers',
+    'd_ff',
+    'small_kernel',
+    'large_kernel',
+    'n_bands',
+    'band_size',
+    'freq_d_model',
+    'freq_intra_heads',
+    'freq_inter_heads',
+    'freq_e_layers',
+    'freq_d_ff',
+)
+
+EVAL_CONFIG_KEYS = (
+    'lambda_js',
+    'temp',
+    'anomaly_ratio',
+    'vus_buffer',
+    'vus_thre',
+    'lr',
+    'num_epochs',
+    'batch_size',
+    'accumulation_steps',
+)
+
+
+def canonical_dataset_name(name):
+    return 'SWAN' if name in ('SWAN', 'NIPS_TS_Swan') else name
+
+
 def remap_checkpoint_keys(state_dict):
     """Map released MTFA checkpoint parameter names to the refactored module hierarchy."""
     mapped = {}
@@ -53,6 +90,31 @@ class Trainer:
         self.save_dir = os.path.join(self.model_save_path, f'seed{self.seed}', self.dataset)
         self.mse_loss = nn.MSELoss(reduction='mean')
         self._build_model()
+
+    def _model_config(self):
+        cfg = {key: getattr(self, key) for key in MODEL_CONFIG_KEYS}
+        cfg['dataset'] = canonical_dataset_name(cfg['dataset'])
+        return cfg
+
+    def _eval_config(self):
+        return {key: getattr(self, key) for key in EVAL_CONFIG_KEYS}
+
+    def _validate_checkpoint_config(self, saved_cfg, source_label):
+        expected = self._model_config()
+        mismatches = []
+        for key, exp_val in expected.items():
+            if key not in saved_cfg:
+                continue
+            got_val = saved_cfg[key]
+            if key == 'dataset':
+                got_val = canonical_dataset_name(got_val)
+            if got_val != exp_val:
+                mismatches.append(f'{key}: checkpoint={got_val!r} vs current={exp_val!r}')
+        if mismatches:
+            raise ValueError(
+                f'Checkpoint configuration mismatch ({source_label}): '
+                + '; '.join(mismatches)
+            )
 
     def _build_model(self):
         self.model = MTFA(
@@ -98,7 +160,7 @@ class Trainer:
         """Collect base scores and dual-axis spectral interaction discrepancies (d^I, d^E)."""
         bases, d_intra_list, d_inter_list, labels_list = [], [], [], []
         lfma = self.model.lfma
-        layer = lfma.layers[0]
+        n_layers = len(lfma.layers)
 
         with torch.no_grad():
             for data, labels in loader:
@@ -110,12 +172,20 @@ class Trainer:
                 bases.append(base.cpu().numpy())
 
                 # Dual-axis spectral interaction consistency between X and \hat{X}_m
-                intra_x, inter_x = layer._last_intra_out, layer._last_inter_out
+                intra_x = [ly._last_intra_out for ly in lfma.layers]
+                inter_x = [ly._last_inter_out for ly in lfma.layers]
                 _ = lfma(rec_mtm)
-                intra_hat, inter_hat = layer._last_intra_out, layer._last_inter_out
 
-                d_intra = ((intra_x - intra_hat) ** 2).mean(dim=(1, 2, 3, 4)).cpu().numpy()[:, None]
-                d_inter = ((inter_x - inter_hat) ** 2).mean(dim=(1, 2, 3, 4)).cpu().numpy()[:, None]
+                d_intra_t = sum(
+                    ((a - ly._last_intra_out) ** 2).mean(dim=(1, 2, 3, 4))
+                    for a, ly in zip(intra_x, lfma.layers)
+                ) / n_layers
+                d_inter_t = sum(
+                    ((a - ly._last_inter_out) ** 2).mean(dim=(1, 2, 3, 4))
+                    for a, ly in zip(inter_x, lfma.layers)
+                ) / n_layers
+                d_intra = d_intra_t.cpu().numpy()[:, None]
+                d_inter = d_inter_t.cpu().numpy()[:, None]
                 d_intra_list.append(np.repeat(d_intra, win_len, axis=1))
                 d_inter_list.append(np.repeat(d_inter, win_len, axis=1))
                 labels_list.append(labels.numpy() if hasattr(labels, 'numpy') else np.asarray(labels))
@@ -149,6 +219,12 @@ class Trainer:
     def train(self):
         print('====================== TRAIN MODE ======================')
         mkdir(self.save_dir)
+        # Clear stale outputs from previous runs in the same save directory
+        for stale_name in ('checkpoint.pth', 'scores.npz', 'test_metrics.json'):
+            stale_path = os.path.join(self.save_dir, stale_name)
+            if os.path.isfile(stale_path):
+                os.remove(stale_path)
+
         early_stopping = EarlyStopping(patience=self.patience, verbose=True)
 
         cfg_dump = {
@@ -193,7 +269,7 @@ class Trainer:
                 f'Epoch {epoch + 1:02d} | Train Loss: {train_loss:.5f} | '
                 f'J_align: {js_mean:.6f} | Val Loss: {val_loss:.5f}'
             )
-            early_stopping(val_loss, self.model, self.save_dir)
+            early_stopping(val_loss, self.model, self.save_dir, model_config=self._model_config())
             if early_stopping.early_stop:
                 print('Early stopping triggered.')
                 break
@@ -208,8 +284,24 @@ class Trainer:
             self.save_dir, 'checkpoint.pth'
         )
         raw_state = torch.load(ckpt_path, map_location=self.device)
+        saved_cfg = None
+        cfg_source = ckpt_path
         if isinstance(raw_state, dict) and 'state_dict' in raw_state:
+            saved_cfg = raw_state.get('model_config') or raw_state.get('config')
             raw_state = raw_state['state_dict']
+        if saved_cfg is None:
+            sibling_cfg = os.path.join(os.path.dirname(os.path.abspath(ckpt_path)), 'config.json')
+            if os.path.isfile(sibling_cfg):
+                with open(sibling_cfg, encoding='utf-8') as f:
+                    saved_cfg = json.load(f)
+                cfg_source = sibling_cfg
+        if isinstance(saved_cfg, dict):
+            self._validate_checkpoint_config(saved_cfg, cfg_source)
+        else:
+            print(
+                f'[Warning] No model_config found for {ckpt_path}; '
+                'validating tensor shapes via strict state_dict loading only.'
+            )
         self.model.load_state_dict(remap_checkpoint_keys(raw_state), strict=True)
         self.model.eval()
 
@@ -254,7 +346,11 @@ class Trainer:
 
         report = {
             'dataset': self.dataset,
-            'seed': self.seed,
+            'canonical_dataset': canonical_dataset_name(self.dataset),
+            'seed': int(self.seed),
+            'checkpoint_path': os.path.abspath(ckpt_path),
+            'model_config': self._model_config(),
+            'eval_config': self._eval_config(),
             'threshold': threshold,
             'val_mean_intra': mean_intra,
             'val_mean_inter': mean_inter,
