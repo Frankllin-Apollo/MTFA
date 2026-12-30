@@ -174,7 +174,7 @@ python run.py \
 
 ## Five-Seed Benchmark Results
 
-Averaged over five independent random seeds (`2027`–`2031`) under strict non-point-adjusted evaluation (official TSB-AD VUS with maximum buffer `200` and `250` thresholds):
+Averaged over five independent random seeds (`2027`–`2031`):
 
 | Dataset | VUS-ROC (%) | VUS-PR (%) |
 |---|---:|---:|
