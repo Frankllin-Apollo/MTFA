@@ -1,5 +1,5 @@
 import argparse
-import os
+import math
 
 from torch.backends import cudnn
 
@@ -18,7 +18,79 @@ DATASET_PROFILES = {
 }
 
 
-def parse_args():
+def _validate_args(args):
+    if args.checkpoint_path is not None and args.mode != 'test':
+        raise ValueError(
+            '--checkpoint_path is only allowed with --mode test '
+            '(do not pass an external checkpoint with --mode train or --mode both).'
+        )
+    if args.num_epochs <= 0:
+        raise ValueError(f'--num_epochs must be positive, got {args.num_epochs}')
+    if args.patience <= 0:
+        raise ValueError(f'--patience must be positive, got {args.patience}')
+    if args.batch_size <= 0:
+        raise ValueError(f'--batch_size must be positive, got {args.batch_size}')
+    if args.accumulation_steps <= 0:
+        raise ValueError(f'--accumulation_steps must be positive, got {args.accumulation_steps}')
+    if not math.isfinite(args.lr) or args.lr <= 0.0:
+        raise ValueError(f'--lr must be a positive finite float, got {args.lr}')
+
+    if args.win_size <= 0:
+        raise ValueError(f'--win_size must be positive, got {args.win_size}')
+    if args.input_c <= 0 or args.output_c <= 0:
+        raise ValueError(f'--input_c and --output_c must be positive, got {args.input_c}, {args.output_c}')
+
+    if args.d_model <= 0 or args.d_model % 2 != 0:
+        raise ValueError(f'--d_model must be a positive even integer, got {args.d_model}')
+    if args.n_heads <= 0 or args.d_model % args.n_heads != 0:
+        raise ValueError(
+            f'--n_heads ({args.n_heads}) must be positive and divide --d_model ({args.d_model})'
+        )
+    if args.e_layers <= 0:
+        raise ValueError(f'--e_layers must be positive, got {args.e_layers}')
+    if args.d_ff <= 0:
+        raise ValueError(f'--d_ff must be positive, got {args.d_ff}')
+    if not math.isfinite(args.dropout) or not (0.0 <= args.dropout < 1.0):
+        raise ValueError(f'--dropout must be in [0, 1), got {args.dropout}')
+    if args.small_kernel <= 0 or args.large_kernel <= 0:
+        raise ValueError(
+            f'--small_kernel and --large_kernel must be positive, '
+            f'got {args.small_kernel}, {args.large_kernel}'
+        )
+
+    n_freq = args.win_size // 2 + 1
+    if args.n_bands <= 0 or args.band_size <= 0 or args.n_bands * args.band_size != n_freq:
+        raise ValueError(
+            f'--n_bands * --band_size ({args.n_bands}*{args.band_size}) must equal '
+            f'win_size // 2 + 1 ({n_freq})'
+        )
+    if min(
+        args.freq_d_model,
+        args.freq_intra_heads,
+        args.freq_inter_heads,
+        args.freq_e_layers,
+        args.freq_d_ff,
+    ) <= 0:
+        raise ValueError('All LFMA dimension and layer arguments must be positive')
+    if args.freq_d_model % args.freq_intra_heads != 0 or args.freq_d_model % args.freq_inter_heads != 0:
+        raise ValueError(
+            f'--freq_d_model ({args.freq_d_model}) must be divisible by '
+            f'--freq_intra_heads ({args.freq_intra_heads}) and --freq_inter_heads ({args.freq_inter_heads})'
+        )
+
+    if not math.isfinite(args.lambda_js) or args.lambda_js < 0.0:
+        raise ValueError(f'--lambda_js must be a non-negative finite float, got {args.lambda_js}')
+    if not math.isfinite(args.temp) or args.temp <= 0.0:
+        raise ValueError(f'--temp must be a positive finite float, got {args.temp}')
+    if not math.isfinite(args.anomaly_ratio) or not (0.0 < args.anomaly_ratio < 100.0):
+        raise ValueError(f'--anomaly_ratio must be in (0, 100), got {args.anomaly_ratio}')
+    if args.vus_buffer <= 0 or args.vus_thre <= 0:
+        raise ValueError(
+            f'--vus_buffer and --vus_thre must be positive, got {args.vus_buffer}, {args.vus_thre}'
+        )
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='MTFA: Multivariate Time Series Anomaly Detection')
     parser.add_argument('--dataset', type=str, default='SMD',
                         choices=list(DATASET_PROFILES.keys()))
@@ -67,12 +139,7 @@ def parse_args():
     parser.add_argument('--vus_thre', type=int, default=250)
     parser.add_argument('--require_all_metrics', action='store_true')
 
-    args = parser.parse_args()
-    if args.checkpoint_path is not None and args.mode != 'test':
-        raise ValueError(
-            '--checkpoint_path is only allowed with --mode test '
-            '(do not pass an external checkpoint with --mode train or --mode both).'
-        )
+    args = parser.parse_args(argv)
     profile = DATASET_PROFILES[args.dataset]
     if args.input_c is None:
         args.input_c = profile['channels']
@@ -86,6 +153,8 @@ def parse_args():
         args.anomaly_ratio = profile['ratio']
     if args.temp is None:
         args.temp = profile['temp']
+
+    _validate_args(args)
     return args
 
 

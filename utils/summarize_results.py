@@ -2,8 +2,8 @@
 
 Standard deviations use population std (ddof=0) over the evaluated random seeds,
 matching Supplementary Tables S1-S2. Missing seeds, non-finite metrics, mismatched
-seed/dataset metadata, duplicate checkpoint paths, or mixed model/evaluation
-configurations across seeds raise an error by default.
+seed/dataset metadata, duplicate checkpoint weights (by state_dict SHA-256 or path),
+or mixed model/training/evaluation configurations across seeds raise an error by default.
 """
 
 import argparse
@@ -17,18 +17,28 @@ import numpy as np
 DEFAULT_DATASETS = ['SWaT', 'SMD', 'PSM', 'HAI', 'MSL', 'SWAN']
 DEFAULT_SEEDS = [2027, 2028, 2029, 2030, 2031]
 
+PER_RUN_IGNORED_KEYS = {'seed', 'epoch', 'best_val_loss'}
+
 
 def _canonical_dataset(name):
     return 'SWAN' if name in ('SWAN', 'NIPS_TS_Swan') else name
 
 
+def _strip_per_run_keys(cfg):
+    if not isinstance(cfg, dict):
+        return None
+    return {k: v for k, v in cfg.items() if k not in PER_RUN_IGNORED_KEYS}
+
+
 def _config_signature(data):
-    model_cfg = data.get('model_config')
-    eval_cfg = data.get('eval_config')
-    if model_cfg is None and eval_cfg is None:
+    model_cfg = _strip_per_run_keys(data.get('model_config'))
+    train_cfg = _strip_per_run_keys(data.get('train_config'))
+    eval_cfg = _strip_per_run_keys(data.get('eval_config'))
+    if model_cfg is None and train_cfg is None and eval_cfg is None:
         return None
     return (
         json.dumps(model_cfg or {}, sort_keys=True),
+        json.dumps(train_cfg or {}, sort_keys=True),
         json.dumps(eval_cfg or {}, sort_keys=True),
     )
 
@@ -46,7 +56,7 @@ def main():
     parser.add_argument(
         '--allow_mixed_configs',
         action='store_true',
-        help='Allow aggregating runs whose recorded model_config / eval_config differ',
+        help='Allow aggregating runs whose recorded model/train/eval configs differ',
     )
     args = parser.parse_args()
 
@@ -60,6 +70,7 @@ def main():
         ref_sig = None
         ref_seed = None
         seen_ckpts = {}
+        seen_hashes = {}
 
         for seed in args.seeds:
             path = os.path.join(args.save_path, f'seed{seed}', ds, 'test_metrics.json')
@@ -80,20 +91,35 @@ def main():
                 provenance_errors.append(
                     f'{path}: recorded seed={rec_seed!r} does not match expected {seed}'
                 )
+            ckpt_seed = data.get('checkpoint_seed')
+            if ckpt_seed is not None and int(ckpt_seed) != int(seed):
+                provenance_errors.append(
+                    f'{path}: checkpoint_seed={ckpt_seed!r} does not match expected {seed}'
+                )
 
-            # Guard against multiple seeds accidentally evaluating the same checkpoint file
+            # Guard against duplicate model weights across seeds (by tensor SHA-256 and by path)
+            state_hash = data.get('state_dict_sha256')
+            if state_hash is not None:
+                if state_hash in seen_hashes:
+                    provenance_errors.append(
+                        f'{ds}: seed{seed} and seed{seen_hashes[state_hash]} share identical '
+                        f'model weights (state_dict_sha256={state_hash[:12]}...)'
+                    )
+                else:
+                    seen_hashes[state_hash] = seed
+
             ckpt_path = data.get('checkpoint_path')
             if ckpt_path is not None:
                 norm_ckpt = os.path.normpath(ckpt_path)
                 if norm_ckpt in seen_ckpts:
                     provenance_errors.append(
                         f'{ds}: seed{seed} and seed{seen_ckpts[norm_ckpt]} evaluated '
-                        f'the same checkpoint ({norm_ckpt})'
+                        f'the same checkpoint path ({norm_ckpt})'
                     )
                 else:
                     seen_ckpts[norm_ckpt] = seed
 
-            # Verify consistent model/evaluation configuration across seeds of a dataset
+            # Verify consistent model/train/eval configuration across seeds of a dataset
             sig = _config_signature(data)
             if not args.allow_mixed_configs:
                 if ref_seed is None:

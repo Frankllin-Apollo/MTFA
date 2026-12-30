@@ -16,8 +16,8 @@ class ScaledDotProductAttention(nn.Module):
         _, _, _, head_dim = queries.shape
         scale = self.scale or (1.0 / math.sqrt(head_dim))
         scores = torch.einsum('blhe,bshe->bhls', queries, keys) * scale
-        attn = self.dropout(torch.softmax(scores, dim=-1))
-        out = torch.einsum('bhls,bshd->blhd', attn, values)
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.einsum('bhls,bshd->blhd', self.dropout(attn), values)
         return out.contiguous(), attn
 
 

@@ -11,6 +11,7 @@ from model import MTFA, js_divergence
 from utils import (
     EarlyStopping,
     check_metric_dependencies,
+    compute_state_dict_sha256,
     evaluate_scores,
     get_loaders,
     mkdir,
@@ -37,21 +38,38 @@ MODEL_CONFIG_KEYS = (
     'freq_d_ff',
 )
 
-EVAL_CONFIG_KEYS = (
+TRAIN_CONFIG_KEYS = (
     'lambda_js',
+    'lr',
+    'num_epochs',
+    'patience',
+    'batch_size',
+    'accumulation_steps',
+    'dropout',
+)
+
+EVAL_CONFIG_KEYS = (
     'temp',
     'anomaly_ratio',
     'vus_buffer',
     'vus_thre',
-    'lr',
-    'num_epochs',
-    'batch_size',
-    'accumulation_steps',
 )
 
 
 def canonical_dataset_name(name):
     return 'SWAN' if name in ('SWAN', 'NIPS_TS_Swan') else name
+
+
+def _atomic_write_json(path, payload):
+    tmp_path = f'{path}.tmp.{os.getpid()}'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def remap_checkpoint_keys(state_dict):
@@ -95,6 +113,9 @@ class Trainer:
         cfg = {key: getattr(self, key) for key in MODEL_CONFIG_KEYS}
         cfg['dataset'] = canonical_dataset_name(cfg['dataset'])
         return cfg
+
+    def _train_config(self):
+        return {key: getattr(self, key) for key in TRAIN_CONFIG_KEYS}
 
     def _eval_config(self):
         return {key: getattr(self, key) for key in EVAL_CONFIG_KEYS}
@@ -174,6 +195,8 @@ class Trainer:
                 # Dual-axis spectral interaction consistency between X and \hat{X}_m
                 intra_x = [ly._last_intra_out for ly in lfma.layers]
                 inter_x = [ly._last_inter_out for ly in lfma.layers]
+                if any(t is None for t in intra_x) or any(t is None for t in inter_x):
+                    raise RuntimeError('LFMA spectral cache missing; ensure model.eval() is active.')
                 _ = lfma(rec_mtm)
 
                 d_intra_t = sum(
@@ -210,69 +233,109 @@ class Trainer:
             for data, _ in self.valid_loader:
                 data = data.float().to(self.device)
                 loss, _ = self.cal_loss(self.model(data), data)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f'Non-finite validation batch loss: {loss.item()}')
                 loss_sum += loss.item() * len(data)
                 count += len(data)
         if count == 0:
             raise ValueError('Validation loader is empty')
-        return loss_sum / count
+        val_loss = loss_sum / count
+        if not np.isfinite(val_loss):
+            raise FloatingPointError(f'Non-finite validation loss: {val_loss}')
+        return val_loss
 
     def train(self):
         print('====================== TRAIN MODE ======================')
+        if self.num_epochs <= 0:
+            raise ValueError(f'num_epochs must be positive, got {self.num_epochs}')
         mkdir(self.save_dir)
-        # Clear stale outputs from previous runs in the same save directory
-        for stale_name in ('checkpoint.pth', 'scores.npz', 'test_metrics.json'):
-            stale_path = os.path.join(self.save_dir, stale_name)
-            if os.path.isfile(stale_path):
-                os.remove(stale_path)
 
+        # Stage new checkpoints in an isolated file so interrupted runs preserve prior best weights
+        staging_name = f'.checkpoint.staging.{os.getpid()}.pth'
+        staging_path = os.path.join(self.save_dir, staging_name)
         early_stopping = EarlyStopping(patience=self.patience, verbose=True)
 
-        cfg_dump = {
-            k: v
-            for k, v in vars(self).items()
-            if isinstance(v, (int, float, str, bool))
-        }
-        with open(os.path.join(self.save_dir, 'config.json'), 'w', encoding='utf-8') as f:
-            json.dump(cfg_dump, f, indent=2, sort_keys=True)
-
         accum = max(int(self.accumulation_steps), 1)
-        for epoch in range(self.num_epochs):
-            self.model.train()
-            loss_sum, js_sum, count = 0.0, 0.0, 0
-            total_batches = len(self.train_loader)
-            total_samples = len(self.train_loader.dataset)
+        try:
+            for epoch in range(self.num_epochs):
+                self.model.train()
+                loss_sum, js_sum, count = 0.0, 0.0, 0
+                total_batches = len(self.train_loader)
+                total_samples = len(self.train_loader.dataset)
 
-            for batch_idx, (data, _) in enumerate(tqdm(self.train_loader, desc=f'Epoch {epoch + 1}')):
-                if batch_idx % accum == 0:
-                    self.optimizer.zero_grad()
-                    group_batches = min(accum, total_batches - batch_idx)
-                    group_samples = min(
-                        group_batches * self.batch_size,
-                        total_samples - batch_idx * self.batch_size,
+                for batch_idx, (data, _) in enumerate(tqdm(self.train_loader, desc=f'Epoch {epoch + 1}')):
+                    if batch_idx % accum == 0:
+                        self.optimizer.zero_grad()
+                        group_batches = min(accum, total_batches - batch_idx)
+                        group_samples = min(
+                            group_batches * self.batch_size,
+                            total_samples - batch_idx * self.batch_size,
+                        )
+                    data = data.float().to(self.device)
+                    loss, j_align = self.cal_loss(self.model(data), data)
+                    if not torch.isfinite(loss) or not torch.isfinite(j_align):
+                        raise FloatingPointError(
+                            f'Non-finite training loss at epoch {epoch + 1}, batch {batch_idx}: '
+                            f'loss={loss.item()}, j_align={j_align.item()}'
+                        )
+                    (loss * (len(data) / group_samples)).backward()
+
+                    if (batch_idx + 1) % accum == 0 or (batch_idx + 1) == total_batches:
+                        self.optimizer.step()
+
+                    loss_sum += loss.item() * len(data)
+                    js_sum += j_align.item() * len(data)
+                    count += len(data)
+
+                self.scheduler.step()
+                train_loss = loss_sum / count
+                js_mean = js_sum / count
+                if not (np.isfinite(train_loss) and np.isfinite(js_mean)):
+                    raise FloatingPointError(
+                        f'Non-finite epoch training summary at epoch {epoch + 1}: '
+                        f'train_loss={train_loss}, js_mean={js_mean}'
                     )
-                data = data.float().to(self.device)
-                loss, j_align = self.cal_loss(self.model(data), data)
-                (loss * (len(data) / group_samples)).backward()
+                val_loss = self.validate()
+                print(
+                    f'Epoch {epoch + 1:02d} | Train Loss: {train_loss:.5f} | '
+                    f'J_align: {js_mean:.6f} | Val Loss: {val_loss:.5f}'
+                )
+                ckpt_meta = {
+                    'model_config': self._model_config(),
+                    'train_config': self._train_config(),
+                    'seed': int(self.seed),
+                    'epoch': int(epoch + 1),
+                }
+                early_stopping(
+                    val_loss,
+                    self.model,
+                    self.save_dir,
+                    checkpoint_meta=ckpt_meta,
+                    filename=staging_name,
+                )
+                if early_stopping.early_stop:
+                    print('Early stopping triggered.')
+                    break
 
-                if (batch_idx + 1) % accum == 0 or (batch_idx + 1) == total_batches:
-                    self.optimizer.step()
+            if not early_stopping.saved or not os.path.isfile(staging_path):
+                raise RuntimeError('Training completed without saving a valid checkpoint.')
 
-                loss_sum += loss.item() * len(data)
-                js_sum += j_align.item() * len(data)
-                count += len(data)
-
-            self.scheduler.step()
-            train_loss = loss_sum / count
-            js_mean = js_sum / count
-            val_loss = self.validate()
-            print(
-                f'Epoch {epoch + 1:02d} | Train Loss: {train_loss:.5f} | '
-                f'J_align: {js_mean:.6f} | Val Loss: {val_loss:.5f}'
-            )
-            early_stopping(val_loss, self.model, self.save_dir, model_config=self._model_config())
-            if early_stopping.early_stop:
-                print('Early stopping triggered.')
-                break
+            # Promote new checkpoint atomically and clear stale evaluation artifacts from prior runs
+            os.replace(staging_path, os.path.join(self.save_dir, 'checkpoint.pth'))
+            cfg_dump = {
+                k: v
+                for k, v in vars(self).items()
+                if isinstance(v, (int, float, str, bool))
+            }
+            _atomic_write_json(os.path.join(self.save_dir, 'config.json'), cfg_dump)
+            for stale_name in ('scores.npz', 'test_metrics.json'):
+                stale_path = os.path.join(self.save_dir, stale_name)
+                if os.path.isfile(stale_path):
+                    os.remove(stale_path)
+        except Exception:
+            if os.path.exists(staging_path):
+                os.remove(staging_path)
+            raise
 
     def test(self):
         print('====================== TEST MODE ======================')
@@ -284,50 +347,107 @@ class Trainer:
             self.save_dir, 'checkpoint.pth'
         )
         raw_state = torch.load(ckpt_path, map_location=self.device)
-        saved_cfg = None
+
+        saved_model_cfg = None
+        saved_train_cfg = None
+        saved_seed = None
+        saved_epoch = None
+        saved_val_loss = None
         cfg_source = ckpt_path
+
         if isinstance(raw_state, dict) and 'state_dict' in raw_state:
-            saved_cfg = raw_state.get('model_config') or raw_state.get('config')
+            saved_model_cfg = raw_state.get('model_config') or raw_state.get('config')
+            saved_train_cfg = raw_state.get('train_config')
+            saved_seed = raw_state.get('seed')
+            saved_epoch = raw_state.get('epoch')
+            saved_val_loss = raw_state.get('best_val_loss')
             raw_state = raw_state['state_dict']
-        if saved_cfg is None:
-            sibling_cfg = os.path.join(os.path.dirname(os.path.abspath(ckpt_path)), 'config.json')
-            if os.path.isfile(sibling_cfg):
-                with open(sibling_cfg, encoding='utf-8') as f:
-                    saved_cfg = json.load(f)
-                cfg_source = sibling_cfg
-        if isinstance(saved_cfg, dict):
-            self._validate_checkpoint_config(saved_cfg, cfg_source)
+
+        sibling_cfg_data = None
+        sibling_cfg_path = os.path.join(os.path.dirname(os.path.abspath(ckpt_path)), 'config.json')
+        if os.path.isfile(sibling_cfg_path):
+            with open(sibling_cfg_path, encoding='utf-8') as f:
+                sibling_cfg_data = json.load(f)
+
+        if saved_model_cfg is None and isinstance(sibling_cfg_data, dict):
+            saved_model_cfg = sibling_cfg_data
+            cfg_source = sibling_cfg_path
+        if saved_train_cfg is None and isinstance(sibling_cfg_data, dict):
+            extracted = {k: sibling_cfg_data[k] for k in TRAIN_CONFIG_KEYS if k in sibling_cfg_data}
+            if extracted:
+                saved_train_cfg = extracted
+        if saved_seed is None and isinstance(sibling_cfg_data, dict) and 'seed' in sibling_cfg_data:
+            saved_seed = sibling_cfg_data['seed']
+
+        if isinstance(saved_model_cfg, dict):
+            self._validate_checkpoint_config(saved_model_cfg, cfg_source)
         else:
             print(
                 f'[Warning] No model_config found for {ckpt_path}; '
                 'validating tensor shapes via strict state_dict loading only.'
             )
-        self.model.load_state_dict(remap_checkpoint_keys(raw_state), strict=True)
+
+        if saved_seed is not None and int(saved_seed) != int(self.seed):
+            raise ValueError(
+                f'Checkpoint seed mismatch ({cfg_source}): checkpoint seed={saved_seed} '
+                f'vs requested --seed={self.seed}'
+            )
+
+        remapped_state = remap_checkpoint_keys(raw_state)
+        self.model.load_state_dict(remapped_state, strict=True)
+        state_sha256 = compute_state_dict_sha256(self.model.state_dict())
         self.model.eval()
 
         # 1. Compute validation DualSpec normalization statistics & quantile threshold
         v_base, v_intra, v_inter, _ = self._collect_scores(self.valid_loader)
+        if not (
+            np.all(np.isfinite(v_base))
+            and np.all(np.isfinite(v_intra))
+            and np.all(np.isfinite(v_inter))
+        ):
+            raise FloatingPointError('Non-finite validation scores encountered during inference.')
         mean_intra = max(float(v_intra.mean()), 1e-12)
         mean_inter = max(float(v_inter.mean()), 1e-12)
         val_scores = self._combine_dual_spec(v_base, v_intra, v_inter, mean_intra, mean_inter)
+        if not np.all(np.isfinite(val_scores)):
+            raise FloatingPointError('Non-finite combined validation anomaly scores encountered.')
         threshold = float(np.percentile(val_scores, 100.0 - self.anomaly_ratio))
+        if not np.isfinite(threshold):
+            raise FloatingPointError(f'Non-finite validation threshold: {threshold}')
 
-        # 2. Score test set and save raw score cache for reproducible re-evaluation
+        # 2. Score test set and save raw score cache atomically for reproducible re-evaluation
         t_base, t_intra, t_inter, gt = self._collect_scores(self.test_loader)
+        if not (
+            np.all(np.isfinite(t_base))
+            and np.all(np.isfinite(t_intra))
+            and np.all(np.isfinite(t_inter))
+        ):
+            raise FloatingPointError('Non-finite test scores encountered during inference.')
         test_scores = self._combine_dual_spec(t_base, t_intra, t_inter, mean_intra, mean_inter)
+        if not np.all(np.isfinite(test_scores)):
+            raise FloatingPointError('Non-finite combined test anomaly scores encountered.')
+
         segment_ends = getattr(self.test_loader.dataset, 'evaluation_segment_ends', None)
         ends_arr = (
             np.asarray([len(gt)], dtype=np.int64)
             if segment_ends is None
             else np.asarray(segment_ends, dtype=np.int64).reshape(-1)
         )
-        np.savez_compressed(
-            os.path.join(self.save_dir, 'scores.npz'),
-            raw=test_scores.astype(np.float64),
-            val_raw=val_scores.astype(np.float64),
-            gt=gt.astype(np.int64),
-            ends=ends_arr,
-        )
+        scores_dst = os.path.join(self.save_dir, 'scores.npz')
+        scores_tmp = os.path.join(self.save_dir, f'.scores.tmp.{os.getpid()}.npz')
+        try:
+            np.savez_compressed(
+                scores_tmp,
+                raw=test_scores.astype(np.float64),
+                val_raw=val_scores.astype(np.float64),
+                gt=gt.astype(np.int64),
+                ends=ends_arr,
+            )
+            os.replace(scores_tmp, scores_dst)
+        except Exception:
+            if os.path.exists(scores_tmp):
+                os.remove(scores_tmp)
+            raise
 
         # 3. Evaluate with original official metrics (strict no-PA)
         metrics = evaluate_scores(
@@ -348,8 +468,13 @@ class Trainer:
             'dataset': self.dataset,
             'canonical_dataset': canonical_dataset_name(self.dataset),
             'seed': int(self.seed),
+            'checkpoint_seed': int(saved_seed) if saved_seed is not None else None,
+            'checkpoint_epoch': int(saved_epoch) if saved_epoch is not None else None,
+            'checkpoint_best_val_loss': float(saved_val_loss) if saved_val_loss is not None else None,
             'checkpoint_path': os.path.abspath(ckpt_path),
+            'state_dict_sha256': state_sha256,
             'model_config': self._model_config(),
+            'train_config': saved_train_cfg,
             'eval_config': self._eval_config(),
             'threshold': threshold,
             'val_mean_intra': mean_intra,
@@ -357,6 +482,5 @@ class Trainer:
             'evaluated_points': int(len(gt)),
             'metrics': metrics,
         }
-        with open(os.path.join(self.save_dir, 'test_metrics.json'), 'w', encoding='utf-8') as f:
-            json.dump(report, f, indent=2)
+        _atomic_write_json(os.path.join(self.save_dir, 'test_metrics.json'), report)
         return metrics

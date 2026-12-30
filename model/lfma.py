@@ -117,9 +117,13 @@ class LFMAEncoderLayer(nn.Module):
             .permute(0, 1, 3, 2, 4)
         )
 
-        # Cache branch representations for inference-time dual-axis spectral consistency.
-        self._last_intra_out = intra_out
-        self._last_inter_out = inter_out
+        # Cache branch representations only in eval mode for inference-time dual-axis consistency.
+        if not self.training:
+            self._last_intra_out = intra_out
+            self._last_inter_out = inter_out
+        else:
+            self._last_intra_out = None
+            self._last_inter_out = None
 
         hidden = self.norm1(x + self.dropout(intra_out) + self.dropout(inter_out))
         ff = self.linear2(self.dropout(F.gelu(self.linear1(hidden))))
